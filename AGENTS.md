@@ -74,3 +74,11 @@ Pint, Larastan and the tests before every push. Fix what they report; don't bypa
   with fewer iterations. Say what they were measured with when you update them.
 - The fake FCM server speaks HTTP/1.1 only; `FakeFcmServer` downgrades the SDK's HTTP/2 requests so they run
   concurrently, as they would against Firebase. Keep that in mind when FCM numbers change unexpectedly.
+
+## Releasing
+
+1. In CHANGELOG.md, turn `[Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` with a new empty `[Unreleased]` above it,
+   and update the link references at the bottom.
+2. Commit, tag with `git tag -a vX.Y.Z -m "X.Y.Z"`, and push the commit and the tag.
+3. The Release workflow creates the GitHub release with the notes of that section; it fails if the section is
+   missing or has no date. For a tag that already exists, run it by hand: `gh workflow run release.yml -f tag=vX.Y.Z`.
