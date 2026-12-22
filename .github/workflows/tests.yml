@@ -30,7 +30,7 @@ jobs:
             testbench: '^11.0'
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: shivammathur/setup-php@v2
         with:
