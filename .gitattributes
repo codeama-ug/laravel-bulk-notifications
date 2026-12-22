@@ -1,0 +1,15 @@
+# Keep development files out of the Composer package.
+/.gitattributes export-ignore
+/.githooks export-ignore
+/.github export-ignore
+/.gitignore export-ignore
+/AGENTS.md export-ignore
+/benchmarks export-ignore
+/bin export-ignore
+/compose.yaml export-ignore
+/docker export-ignore
+/phpbench.json export-ignore
+/phpstan.neon.dist export-ignore
+/phpunit.xml.dist export-ignore
+/pint.json export-ignore
+/tests export-ignore

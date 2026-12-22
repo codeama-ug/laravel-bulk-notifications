@@ -1,0 +1,8 @@
+# Keeps the GitHub Actions in .github/workflows up to date. Composer dependencies are left out on purpose:
+# a library commits no composer.lock, and CI already tests the newest and oldest allowed versions.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

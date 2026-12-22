@@ -1,0 +1,49 @@
+# Development environment for the tests and benchmarks, see "Development" in README.md.
+#
+#   docker compose run --rm php composer update
+#   docker compose run --rm php composer test
+#   docker compose run --rm bench
+
+x-php: &php
+  build:
+    context: docker
+    args:
+      PHP_VERSION: ${PHP_VERSION:-8.3}
+  image: laravel-bulk-notifications-php:${PHP_VERSION:-8.3}
+  user: "${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
+  volumes:
+    - .:/app
+    - vendor:/app/vendor
+  working_dir: /app
+
+services:
+  php:
+    <<: *php
+
+  bench:
+    <<: *php
+    command: composer bench
+    environment:
+      BENCH_DB_CONNECTION: ${BENCH_DB_CONNECTION:-mysql}
+      BENCH_DB_HOST: ${BENCH_DB_HOST:-mysql}
+      BENCH_FCM_LATENCY_MS: ${BENCH_FCM_LATENCY_MS:-50}
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+      MYSQL_DATABASE: bulk_notifications_bench
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  vendor:
+    name: laravel-bulk-notifications-vendor-php${PHP_VERSION:-8.3}

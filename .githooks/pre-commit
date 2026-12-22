@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+#
+# Checks the code style of the staged PHP files with Pint, like the Code style workflow.
+# Enable the hooks with `git config core.hooksPath .githooks`; skip them once with `git commit --no-verify`.
+
+set -uo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+mapfile -t files < <(git diff --cached --name-only --diff-filter=ACMR -- '*.php')
+
+if ((${#files[@]} == 0)); then
+    exit 0
+fi
+
+echo "pre-commit: checking the code style of ${#files[@]} staged PHP file(s)..."
+
+# Pint reads the files from the working tree, so unstaged changes in a staged file are checked as well.
+if ! output=$(docker compose run --rm -T php vendor/bin/pint --test "${files[@]}" 2>&1); then
+    grep -v -E 'level=warning|Container .* (Creating|Created)' <<<"$output"
+    echo
+    echo "pre-commit: Pint found style issues. Fix them with 'docker compose run --rm php composer lint' and stage the result."
+    exit 1
+fi

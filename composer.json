@@ -1,0 +1,75 @@
+{
+    "name": "codeama/laravel-bulk-notifications",
+    "description": "Send one Laravel notification to many notifiables with chunked database inserts, batched FCM requests and one queued job per chunk.",
+    "type": "library",
+    "homepage": "https://github.com/codeama-ug/laravel-bulk-notifications",
+    "license": "MIT",
+    "support": {
+        "issues": "https://github.com/codeama-ug/laravel-bulk-notifications/issues",
+        "source": "https://github.com/codeama-ug/laravel-bulk-notifications"
+    },
+    "keywords": ["laravel", "notifications", "bulk", "fcm", "firebase"],
+    "require": {
+        "php": "^8.3",
+        "illuminate/bus": "^12.0|^13.0",
+        "illuminate/contracts": "^12.0|^13.0",
+        "illuminate/database": "^12.0|^13.0",
+        "illuminate/notifications": "^12.0|^13.0",
+        "illuminate/queue": "^12.0|^13.0",
+        "illuminate/support": "^12.0|^13.0"
+    },
+    "require-dev": {
+        "ext-openssl": "*",
+        "larastan/larastan": "^3.0",
+        "laravel-notification-channels/fcm": "^6.0",
+        "laravel/pint": "^1.24",
+        "mockery/mockery": "^1.6",
+        "orchestra/testbench": "^10.0|^11.0",
+        "phpbench/phpbench": "^1.7",
+        "phpunit/phpunit": "^11.5"
+    },
+    "conflict": {
+        "laravel-notification-channels/fcm": "<6.0"
+    },
+    "suggest": {
+        "laravel-notification-channels/fcm": "Enables the bulk channel for Firebase Cloud Messaging (FcmChannel)."
+    },
+    "autoload": {
+        "psr-4": {
+            "Codeama\\BulkNotifications\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Codeama\\BulkNotifications\\Benchmarks\\": "benchmarks/",
+            "Codeama\\BulkNotifications\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Codeama\\BulkNotifications\\BulkNotificationServiceProvider"
+            ]
+        }
+    },
+    "scripts": {
+        "test": "phpunit",
+        "lint": "pint",
+        "bench": [
+            "Composer\\Config::disableProcessTimeout",
+            "phpbench run --report=compare"
+        ],
+        "analyse": "phpstan analyse --memory-limit=1G"
+    },
+    "scripts-descriptions": {
+        "test": "Run the PHPUnit test suite.",
+        "lint": "Fix the code style with Laravel Pint.",
+        "bench": "Run the PHPBench benchmarks, see README.md.",
+        "analyse": "Run the static analysis with Larastan."
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+#
+# Runs what CI runs before the commits leave the machine: Pint, Larastan and PHPUnit on PHP 8.3.
+# Set CI_MATRIX=1 to run the full test matrix (bin/test-matrix) instead of the tests on PHP 8.3 alone.
+# Enable the hooks with `git config core.hooksPath .githooks`; skip them once with `git push --no-verify`.
+#
+# The checks run against the working tree, so uncommitted changes are included.
+
+set -uo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+export PHP_VERSION=8.3
+
+run() {
+    local name=$1
+    shift
+
+    printf 'pre-push: %-10s' "$name"
+
+    if output=$("$@" 2>&1); then
+        echo ok
+    else
+        echo FAILED
+        grep -v -E 'level=warning|Container .* (Creating|Created)' <<<"$output" | tail -40
+        echo
+        echo "pre-push: $name failed, nothing was pushed. Skip the checks with 'git push --no-verify'."
+        exit 1
+    fi
+}
+
+run Pint docker compose run --rm -T php vendor/bin/pint --test
+run Larastan docker compose run --rm -T php composer analyse -- --no-progress
+
+if [[ ${CI_MATRIX:-} == 1 ]]; then
+    run Tests bin/test-matrix
+else
+    run Tests docker compose run --rm -T php composer test
+fi

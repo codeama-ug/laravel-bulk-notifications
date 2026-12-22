@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+#
+# Runs the test matrix of .github/workflows/tests.yml locally in Docker:
+# PHP 8.3–8.5 × Laravel 12/13 × lowest/newest dependencies.
+#
+#   bin/test-matrix
+#   PHP_VERSIONS=8.5 LARAVEL_VERSIONS=12 STABILITIES=prefer-lowest bin/test-matrix
+#
+# Every combination installs its dependencies into a throwaway vendor volume, so the vendor volumes of
+# `docker compose run php` and composer.json are left as they are. Downloads are cached in a Docker volume.
+
+set -uo pipefail
+
+cd "$(dirname "$0")/.."
+
+php_versions=(${PHP_VERSIONS:-8.3 8.4 8.5})
+laravel_versions=(${LARAVEL_VERSIONS:-12 13})
+stabilities=(${STABILITIES:-prefer-lowest prefer-stable})
+user="${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
+cache=laravel-bulk-notifications-composer-cache
+logs=$(mktemp -d)
+
+declare -A testbench=([12]='^10.0' [13]='^11.0')
+
+# A new volume is owned by root; let the container user write to the cache.
+docker volume create "$cache" >/dev/null
+docker run --rm -v "$cache":/cache alpine chmod 0777 /cache
+
+for php in "${php_versions[@]}"; do
+    if ! docker image inspect "laravel-bulk-notifications-php:$php" >/dev/null 2>&1; then
+        echo "Building the PHP $php image..."
+        PHP_VERSION=$php docker compose build -q php 2>/dev/null || { echo "Building PHP $php failed."; exit 1; }
+    fi
+done
+
+failed=0
+
+for php in "${php_versions[@]}"; do
+    for laravel in "${laravel_versions[@]}"; do
+        for stability in "${stabilities[@]}"; do
+            name="PHP $php – Laravel $laravel ($stability)"
+            log="$logs/php$php-laravel$laravel-$stability.log"
+            vendor="laravel-bulk-notifications-matrix-$php-$laravel-$stability"
+            # As in CI: Composer skips versions with security advisories, which would raise the lowest versions.
+            blocking=$([[ $stability == prefer-lowest ]] && echo --no-security-blocking)
+
+            printf '%-45s' "$name"
+            start=$SECONDS
+
+            docker volume rm -f "$vendor" >/dev/null
+            docker run --rm -u "$user" \
+                -v "$PWD":/app -v "$vendor":/app/vendor -v "$cache":/cache -e COMPOSER_CACHE_DIR=/cache \
+                -w /app "laravel-bulk-notifications-php:$php" \
+                sh -c "composer update --$stability $blocking --prefer-dist --no-interaction --no-progress \
+                        --with 'orchestra/testbench:${testbench[$laravel]}' \
+                    && composer show laravel/framework | grep '^versions' \
+                    && vendor/bin/phpunit" >"$log" 2>&1
+            status=$?
+            docker volume rm -f "$vendor" >/dev/null
+
+            framework=$(grep -m1 '^versions' "$log" | sed 's/.*\* v\{0,1\}//')
+            summary=$(grep -E '^(OK|Tests:|ERRORS|FAILURES)' "$log" | tail -1)
+
+            if ((status == 0)); then
+                result="ok      Laravel ${framework:-?}  ${summary:-}"
+            else
+                result="FAILED  Laravel ${framework:-?}  ${summary:-see $log}"
+                failed=1
+            fi
+
+            echo "$result  ($((SECONDS - start))s)"
+        done
+    done
+done
+
+echo
+if ((failed)); then
+    echo "Some combinations failed. Logs: $logs"
+    exit 1
+fi
+
+echo "All combinations passed."
+rm -rf "$logs"
