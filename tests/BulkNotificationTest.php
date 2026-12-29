@@ -353,7 +353,8 @@ class BulkNotificationTest extends TestCase
 
     public function test_queued_chunks_load_the_notifiables_from_their_own_connection(): void
     {
-        $this->recordingChannel();
+        $this->app->instance('received', new ArrayObject);
+        app(BulkNotification::class)->extend('custom', RecordingBulkChannel::class);
         $this->createConnection('tenant');
         $sent = $this->recordEvents(NotificationSent::class);
         $names = fn (): array => array_map(fn (NotificationSent $event): string => $event->notifiable->name, $sent->getArrayCopy());
@@ -441,9 +442,8 @@ class BulkNotificationTest extends TestCase
     {
         $first = $this->createUser('de');
         $second = $this->createUser('it');
-        $this->recordingChannel();
         $sent = $this->recordEvents(NotificationSent::class);
-        $notification = new QueuedGreetingNotification(['custom']);
+        $notification = new QueuedGreetingNotification(['database']);
         $loaded = function () use ($sent): array {
             $relations = array_map(fn (NotificationSent $event): bool => $event->notifiable->relationLoaded('teams'), $sent->getArrayCopy());
             $sent->exchangeArray([]);

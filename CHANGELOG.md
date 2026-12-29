@@ -7,6 +7,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- Queued notifications: channels without a bulk implementation, such as mail, are no longer delivered inside the job of the chunk. It queues Laravel's own `SendQueuedNotifications` job per notifiable for them instead. Before, one failing recipient kept the rest of the chunk from being delivered, and a retry delivered the notification again to everyone before them, including the stored database notifications. `viaConnections()`, `viaQueues()`, `withDelay()`, per-channel delays and the notification's middleware now apply to these channels.
 - Notification data that cannot be encoded as JSON throws Laravel's `JsonEncodingException`, as with Laravel's database channel, instead of a `JsonException`.
 - The FCM channel throws a `TypeError` for routes that Laravel's `FcmChannel` does not accept either, e.g. a collection of tokens. They were silently ignored.
 

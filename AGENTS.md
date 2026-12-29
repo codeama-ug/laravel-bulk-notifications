@@ -15,7 +15,8 @@ Supported: PHP 8.3–8.5, Laravel 12 and 13. Don't use language features newer t
 - `src/Recipient.php`: one notifiable plus its own copy of the notification; `locale()` resolves its locale.
 - `src/Contracts/BulkChannel.php`: the contract every bulk channel implements. `send(Collection<int, Recipient>)`.
 - `src/Channels/`: `DatabaseBulkChannel`, `FcmBulkChannel`.
-- `src/Jobs/SendBulkNotification.php`: the queued job for one chunk; takes its queue settings from the notification.
+- `src/Jobs/SendBulkNotification.php`: the queued job for one chunk; takes its queue settings from the notification,
+  delivers the bulk channels and queues Laravel's own job per notifiable for all other channels.
 - `tests/`: PHPUnit with Orchestra Testbench and in-memory SQLite. Fixtures in `tests/Fixtures/`.
 - `benchmarks/`: PHPBench, against MySQL. `benchmarks/Support/` has the query counter and a fake FCM server.
 

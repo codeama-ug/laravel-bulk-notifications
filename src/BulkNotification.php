@@ -2,6 +2,7 @@
 
 namespace Codeama\BulkNotifications;
 
+use Closure;
 use Codeama\BulkNotifications\Channels\DatabaseBulkChannel;
 use Codeama\BulkNotifications\Contracts\BulkChannel;
 use Codeama\BulkNotifications\Jobs\SendBulkNotification;
@@ -41,11 +42,12 @@ use WeakMap;
  * As in Laravel, every notifiable gets its own copy of the notification with one id for all its channels.
  * As there, all of a notifiable's delivery runs in its locale, see {@see Recipient::locale()}: the bulk channels switch to
  * it for every notifiable on their own, this class does for the events, shouldSend() and afterSending().
- * Channels without a bulk implementation fall back to Laravel's regular per-notifiable delivery.
+ * Channels without a bulk implementation fall back to Laravel's regular per-notifiable delivery; for a queued
+ * notification that means one of Laravel's own jobs per notifiable and channel, queued by the job of the chunk.
  *
  * As with Laravel's facade, `sendNow()` always delivers synchronously (the notification's ShouldQueue is
- * ignored) and `send()` queues if the notification implements ShouldQueue, with one job per chunk instead of
- * one per notifiable and channel. Bulk channels fire the same events as Laravel's sender for every recipient
+ * ignored) and `send()` queues if the notification implements ShouldQueue, with one job per chunk for all bulk
+ * channels instead of one per notifiable and channel. Bulk channels fire the same events as Laravel's sender for every recipient
  * (NotificationSending, NotificationSkipped from Laravel 13.28 on, NotificationSent, NotificationFailed) and call
  * afterSending(), but Sending for the whole chunk before it is sent and Sent for the whole chunk afterwards.
  *
@@ -157,14 +159,56 @@ class BulkNotification
             return;
         }
 
+        // Laravel's sender keeps the id of the copy and evaluates shouldSend() itself.
+        $this->deliver($lazy->chunk($chunkSize), $notification, $channels, function (Recipient $recipient, string $channel) use ($manager): void {
+            $manager->sendNow($recipient->notifiable, $recipient->notification, [$channel]);
+        });
+    }
+
+    /**
+     * Deliver one queued chunk through the bulk channels. The recipients of all other channels are not delivered to, but
+     * passed to the callback.
+     *
+     * @internal Used by {@see SendBulkNotification}.
+     *
+     * @param  EloquentCollection<int, Model>  $notifiables
+     * @param  array<int, string>|null  $channels  Overrides the notification's via() for all notifiables.
+     * @param  Closure(Recipient, string): void  $regular  Gets the recipient and the channel.
+     *
+     * @throws Throwable Whatever a bulk channel throws, after NotificationFailed was dispatched for its recipients.
+     */
+    public function sendChunk(EloquentCollection $notifiables, Notification $notification, ?array $channels, Closure $regular): void
+    {
+        $manager = $this->manager();
+
+        if ($manager instanceof NotificationFake) {
+            $manager->sendNow($notifiables, $notification, $channels);
+
+            return;
+        }
+
+        $this->deliver([$notifiables], $notification, $channels, $regular);
+    }
+
+    /**
+     * Hand the recipients of every chunk to the bulk channels, and one by one to the callback for channels without a
+     * bulk implementation.
+     *
+     * @param  iterable<iterable<object>>  $chunks
+     * @param  array<int, string>|null  $channels
+     * @param  Closure(Recipient, string): void  $regular
+     *
+     * @throws Throwable Whatever a channel throws.
+     */
+    protected function deliver(iterable $chunks, Notification $notification, ?array $channels, Closure $regular): void
+    {
         $handlers = [];
 
-        foreach ($lazy->chunk($chunkSize) as $chunk) {
+        foreach ($chunks as $chunk) {
             foreach ($this->recipientsByChannel($chunk, $notification, $channels) as $channel => $recipients) {
                 if (! isset($this->bulkChannels[$channel])) {
-                    // Laravel's sender keeps the id of the copy and evaluates shouldSend() itself.
                     foreach ($recipients as $recipient) {
-                        $manager->sendNow($recipient->notifiable, $recipient->notification, [$channel]);
+                        $regular($recipient, $channel);
                     }
 
                     continue;
