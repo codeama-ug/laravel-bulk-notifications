@@ -4,21 +4,21 @@ namespace Codeama\BulkNotifications\Channels;
 
 use Codeama\BulkNotifications\Contracts\BulkChannel;
 use Codeama\BulkNotifications\Recipient;
+use Illuminate\Database\Eloquent\JsonEncodingException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\MorphMany;
 use Illuminate\Notifications\Notification;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Traits\Localizable;
-use JsonException;
 use RuntimeException;
 
 /**
- * Bulk counterpart of Laravel's DatabaseChannel: builds the same rows, but writes them with a few multi-row INSERTs
- * instead of one INSERT per notifiable.
+ * Bulk counterpart of Laravel's DatabaseChannel: makes the same notification models, but writes them with a few
+ * multi-row INSERTs instead of one INSERT per notifiable.
  *
- * Like DatabaseChannel, it returns the created notification model for every recipient, built from the inserted row
- * without another query. Model events of DatabaseNotification are not fired.
+ * The models are made by the notifiable's relation, so the casts, mutators and default attributes of a custom
+ * notification model apply. Like DatabaseChannel, it returns the model for every recipient. As the models are not saved
+ * one by one, their events are not fired.
  */
 class DatabaseBulkChannel implements BulkChannel
 {
@@ -27,66 +27,43 @@ class DatabaseBulkChannel implements BulkChannel
     public const int ROWS_PER_INSERT = 500;
 
     /**
+     * SQL Server allows 2,100 parameters per statement, a few of which its driver needs itself.
+     */
+    protected const int SQL_SERVER_PARAMETERS = 2000;
+
+    /**
      * @param  Collection<int, Recipient>  $recipients
      * @return array<int, Model> The created notification of every recipient, as DatabaseChannel returns it.
      *
-     * @throws JsonException
+     * @throws JsonEncodingException If a notification's data cannot be encoded.
      */
     public function send(Collection $recipients): array
     {
-        $now = Date::now();
-
-        /** @var array<string, array{model: Model, rows: array<int, array<string, mixed>>, keys: list<int>}> $batches */
+        /** @var array<string, non-empty-array<int, Model>> $batches the models that fit into one INSERT, by recipient key */
         $batches = [];
 
         foreach ($recipients as $key => $recipient) {
-            $notifiable = $recipient->notifiable;
-            $relation = method_exists($notifiable, 'routeNotificationFor')
-                ? $notifiable->routeNotificationFor('database', $recipient->notification)
-                : null;
+            $model = $this->withLocale($recipient->locale(), fn (): Model => $this->makeModel($recipient));
 
-            if (! $relation instanceof MorphMany) {
-                throw new RuntimeException(sprintf(
-                    'Bulk database notifications require routeNotificationForDatabase() of [%s] to return a MorphMany relation.',
-                    $notifiable::class,
-                ));
-            }
-
-            $model = $relation->getRelated();
-            $payload = $this->buildPayload($recipient);
-
-            $row = [
-                ...$payload,
-                $relation->getMorphType() => $relation->getMorphClass(),
-                $relation->getForeignKeyName() => $relation->getParentKey(),
-                'data' => json_encode($payload['data'], JSON_THROW_ON_ERROR),
-                'read_at' => $payload['read_at'] === null ? null : $model->fromDateTime($payload['read_at']),
-            ];
-
-            if ($model->usesTimestamps()) {
-                $row[$model->getCreatedAtColumn()] = $model->fromDateTime($now);
-                $row[$model->getUpdatedAtColumn()] = $model->fromDateTime($now);
-            }
-
-            $table = $model->getConnectionName().'|'.$model->getTable();
-            $batches[$table]['model'] ??= $model;
-            $batches[$table]['rows'][] = $row;
-            $batches[$table]['keys'][] = $key;
+            // The rows of one INSERT need the same columns, but models can share a table and still differ in them.
+            $batch = implode('|', [$model->getConnectionName(), $model->getTable(), ...array_keys($model->getAttributes())]);
+            $batches[$batch][$key] = $model;
         }
 
         $responses = [];
 
-        foreach ($batches as ['model' => $model, 'rows' => $rows, 'keys' => $keys]) {
-            foreach (array_chunk($rows, self::ROWS_PER_INSERT) as $chunk) {
-                $model->getConnection()->table($model->getTable())->insert($chunk);
+        foreach ($batches as $models) {
+            foreach (array_chunk($models, $this->rowsPerInsert(reset($models))) as $chunk) {
+                $chunk[0]->getConnection()->table($chunk[0]->getTable())->insert(
+                    array_map(fn (Model $model): array => $model->getAttributes(), $chunk),
+                );
             }
 
-            foreach ($rows as $index => $row) {
-                // Not newFromBuilder(), which would fire the model's "retrieved" event.
-                $notification = $model->newInstance([], true)->setRawAttributes($row, true);
-                $notification->wasRecentlyCreated = true;
-
-                $responses[$keys[$index]] = $notification;
+            // The state that save() leaves a new model in.
+            foreach ($models as $key => $model) {
+                $model->exists = true;
+                $model->wasRecentlyCreated = true;
+                $responses[$key] = $model->syncOriginal();
             }
         }
 
@@ -94,7 +71,41 @@ class DatabaseBulkChannel implements BulkChannel
     }
 
     /**
-     * Same payload as DatabaseChannel::buildPayload(), with the data translated in the notifiable's locale.
+     * The notification model that DatabaseChannel would create for the recipient, not saved yet.
+     */
+    protected function makeModel(Recipient $recipient): Model
+    {
+        $notifiable = $recipient->notifiable;
+        $relation = method_exists($notifiable, 'routeNotificationFor')
+            ? $notifiable->routeNotificationFor('database', $recipient->notification)
+            : null;
+
+        if (! $relation instanceof MorphMany) {
+            throw new RuntimeException(sprintf(
+                'Bulk database notifications require routeNotificationForDatabase() of [%s] to return a MorphMany relation.',
+                $notifiable::class,
+            ));
+        }
+
+        $model = $relation->make($this->buildPayload($recipient));
+
+        return $model->usesTimestamps() ? $model->updateTimestamps() : $model;
+    }
+
+    /**
+     * @return int<1, max>
+     */
+    protected function rowsPerInsert(Model $model): int
+    {
+        if ($model->getConnection()->getDriverName() !== 'sqlsrv') {
+            return self::ROWS_PER_INSERT;
+        }
+
+        return max(1, min(self::ROWS_PER_INSERT, intdiv(self::SQL_SERVER_PARAMETERS, count($model->getAttributes()))));
+    }
+
+    /**
+     * Same payload as DatabaseChannel::buildPayload().
      *
      * @return array{id: string, type: string, data: array<string, mixed>, read_at: mixed}
      */
@@ -113,7 +124,7 @@ class DatabaseBulkChannel implements BulkChannel
             'type' => method_exists($notification, 'databaseType')
                 ? (string) $notification->databaseType($notifiable)
                 : $notification::class,
-            'data' => $this->withLocale($recipient->locale(), fn () => $this->getData($notifiable, $notification)),
+            'data' => $this->getData($notifiable, $notification),
             'read_at' => method_exists($notification, 'initialDatabaseReadAtValue')
                 ? $notification->initialDatabaseReadAtValue($notifiable)
                 : null,
