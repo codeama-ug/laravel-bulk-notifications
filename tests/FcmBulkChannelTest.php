@@ -7,16 +7,19 @@ use Codeama\BulkNotifications\Tests\Fixtures\GreetingNotification;
 use Codeama\BulkNotifications\Tests\Fixtures\User;
 use Illuminate\Notifications\Events\NotificationFailed;
 use Illuminate\Notifications\Events\NotificationSent;
+use Illuminate\Notifications\RoutesNotifications;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Event;
 use Kreait\Firebase\Contract\Messaging;
 use Kreait\Firebase\Exception\Messaging\NotFound;
 use Kreait\Firebase\Messaging\MessageTarget;
 use Kreait\Firebase\Messaging\MulticastSendReport;
+use Kreait\Firebase\Messaging\RegistrationToken;
 use Kreait\Firebase\Messaging\SendReport;
 use Mockery;
 use NotificationChannels\Fcm\FcmChannel;
 use NotificationChannels\Fcm\FcmMessage;
+use TypeError;
 
 class FcmBulkChannelTest extends TestCase
 {
@@ -73,6 +76,40 @@ class FcmBulkChannelTest extends TestCase
             && $event->data['report']->target()->value() === 'dead-tablet');
     }
 
+    public function test_token_objects_are_accepted_and_empty_tokens_left_out(): void
+    {
+        $notifiable = $this->notifiableWithRoute([RegistrationToken::fromValue('token-object'), '', null, 'token-string']);
+
+        app(BulkNotification::class)->sendNow([$notifiable], new GreetingNotification([FcmChannel::class]));
+
+        $this->assertSame(['token-object', 'token-string'], array_map(fn (FcmMessage $message) => $message->token, $this->requests[0]));
+    }
+
+    public function test_a_route_of_another_type_fails_like_in_fcm_channel(): void
+    {
+        $notifiable = $this->notifiableWithRoute(collect(['token']));
+
+        $this->expectException(TypeError::class);
+
+        app(BulkNotification::class)->sendNow([$notifiable], new GreetingNotification([FcmChannel::class]));
+    }
+
+    public function test_failed_messages_are_reported_in_the_notifiables_locale(): void
+    {
+        $fake = Event::getFacadeRoot();
+        Event::swap($fake->dispatcher);
+        $locales = [];
+        Event::listen(NotificationFailed::class, function () use (&$locales): void {
+            $locales[] = app()->getLocale();
+        });
+        $this->createUser('de', 'dead-phone');
+        $this->createUser('it', 'dead-tablet');
+
+        app(BulkNotification::class)->sendNow(User::query(), new GreetingNotification([FcmChannel::class]));
+
+        $this->assertSame(['de', 'it'], $locales);
+    }
+
     public function test_a_shared_token_reports_to_every_notifiable_that_uses_it(): void
     {
         Event::fake([NotificationFailed::class, NotificationSent::class]);
@@ -110,5 +147,25 @@ class FcmBulkChannelTest extends TestCase
             && $event->response->first()->failures()->count() === 1);
         Event::assertDispatched(NotificationSent::class, fn (NotificationSent $event): bool => $event->notifiable->is($withoutDevice)
             && $event->response === null);
+    }
+
+    /**
+     * A notifiable whose routeNotificationForFcm() returns the given value.
+     */
+    private function notifiableWithRoute(mixed $route): object
+    {
+        return new class($route)
+        {
+            use RoutesNotifications;
+
+            public string $name = 'User';
+
+            public function __construct(private readonly mixed $route) {}
+
+            public function routeNotificationForFcm(): mixed
+            {
+                return $this->route;
+            }
+        };
     }
 }

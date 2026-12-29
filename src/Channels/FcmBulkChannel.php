@@ -6,12 +6,15 @@ use Codeama\BulkNotifications\Contracts\BulkChannel;
 use Codeama\BulkNotifications\Recipient;
 use Illuminate\Contracts\Events\Dispatcher;
 use Illuminate\Notifications\Events\NotificationFailed;
+use Illuminate\Notifications\Notification;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Traits\Localizable;
 use Kreait\Firebase\Contract\Messaging;
 use Kreait\Firebase\Exception\FirebaseException;
 use Kreait\Firebase\Exception\MessagingException;
 use Kreait\Firebase\Messaging\MulticastSendReport;
+use Kreait\Firebase\Messaging\RegistrationTokens;
 use Kreait\Firebase\Messaging\SendReport;
 use NotificationChannels\Fcm\FcmChannel;
 use NotificationChannels\Fcm\FcmMessage;
@@ -58,29 +61,15 @@ class FcmBulkChannel implements BulkChannel
         foreach ($recipients as $key => $recipient) {
             [$notifiable, $notification] = [$recipient->notifiable, $recipient->notification];
 
-            $route = method_exists($notifiable, 'routeNotificationFor')
-                ? $notifiable->routeNotificationFor('fcm', $notification)
-                : null;
+            [$tokens, $message] = $this->withLocale($recipient->locale(), function () use ($notifiable, $notification): array {
+                $tokens = $this->tokens($notifiable, $notification);
 
-            // Like FcmChannel (through the SDK's RegistrationTokens), only empty tokens are left out, not duplicates.
-            $tokens = array_values(array_filter(
-                is_array($route) ? $route : [$route],
-                fn (mixed $token): bool => is_string($token) && $token !== '',
-            ));
+                return [$tokens, $tokens === [] ? null : $this->message($notifiable, $notification)];
+            });
 
-            if ($tokens === []) {
+            if ($message === null) {
                 continue;
             }
-
-            /** @var FcmMessage $message */
-            $message = $this->withLocale(
-                $recipient->locale(),
-                fn () => method_exists($notification, 'toFcm')
-                    ? $notification->toFcm($notifiable)
-                    : throw new RuntimeException(
-                        sprintf('Notification [%s] is missing a toFcm method.', $notification::class)
-                    ),
-            );
 
             $client = $message->client ?? $this->client;
             $clientId = spl_object_id($client);
@@ -108,12 +97,12 @@ class FcmBulkChannel implements BulkChannel
                     if ($report->isFailure()) {
                         $recipient = $recipients[$key];
 
-                        $this->events->dispatch(new NotificationFailed(
+                        $this->withLocale($recipient->locale(), fn () => $this->events->dispatch(new NotificationFailed(
                             $recipient->notifiable,
                             $recipient->notification,
                             FcmChannel::class,
-                            compact('report')
-                        ));
+                            ['report' => $report],
+                        )));
                     }
                 }
             }
@@ -123,5 +112,30 @@ class FcmBulkChannel implements BulkChannel
             fn (array $reports): Collection => Collection::make([MulticastSendReport::withItems($reports)]),
             $reportsByKey,
         );
+    }
+
+    /**
+     * The notifiable's device tokens. The SDK takes strings and RegistrationToken objects, and throws a TypeError for
+     * anything else, as it does with FcmChannel. Empty tokens are left out, duplicates are not.
+     *
+     * @return list<non-empty-string>
+     */
+    protected function tokens(object $notifiable, Notification $notification): array
+    {
+        $route = method_exists($notifiable, 'routeNotificationFor')
+            ? $notifiable->routeNotificationFor('fcm', $notification)
+            : null;
+
+        $tokens = array_filter(Arr::wrap($route), fn (mixed $token): bool => $token !== null && $token !== '');
+
+        // The SDK does not accept an empty list.
+        return $tokens === [] ? [] : RegistrationTokens::fromValue($tokens)->asStrings();
+    }
+
+    protected function message(object $notifiable, Notification $notification): FcmMessage
+    {
+        return method_exists($notification, 'toFcm')
+            ? $notification->toFcm($notifiable)
+            : throw new RuntimeException(sprintf('Notification [%s] is missing a toFcm method.', $notification::class));
     }
 }

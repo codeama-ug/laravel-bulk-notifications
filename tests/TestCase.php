@@ -23,13 +23,7 @@ abstract class TestCase extends Orchestra
 
     protected function defineDatabaseMigrations(): void
     {
-        Schema::create('users', function (Blueprint $table): void {
-            $table->id();
-            $table->string('name');
-            $table->string('locale')->nullable();
-            $table->string('fcm_token')->nullable();
-            $table->timestamps();
-        });
+        $this->createUsersTable();
 
         Schema::create('teams', function (Blueprint $table): void {
             $table->id();
@@ -47,6 +41,29 @@ abstract class TestCase extends Orchestra
             $table->morphs('notifiable');
             $table->text('data');
             $table->timestamp('read_at')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    /**
+     * Adds a connection to an in-memory database of its own, with only a users table.
+     *
+     * @param  array<string, mixed>  $config
+     */
+    protected function createConnection(string $name, array $config = []): void
+    {
+        config(["database.connections.$name" => ['driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '', ...$config]]);
+
+        $this->createUsersTable($name);
+    }
+
+    private function createUsersTable(?string $connection = null): void
+    {
+        Schema::connection($connection)->create('users', function (Blueprint $table): void {
+            $table->id();
+            $table->string('name');
+            $table->string('locale')->nullable();
+            $table->string('fcm_token')->nullable();
             $table->timestamps();
         });
     }

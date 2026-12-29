@@ -20,7 +20,7 @@ Channels without a bulk implementation fall back to Laravel's regular delivery.
 
 - **Failure scope:** an exception during delivery fails the whole chunk, not just one notifiable. Use retry settings wisely. By default, a chunk job is just tried once and then fails.
 - **Event order:** events fire per chunk, so `NotificationSending` fires for all recipients before the first `NotificationSent`.
-- **Database channel:** rows are inserted directly, so no `DatabaseNotification` model events (`creating`, `created`, `saving`, `saved`) are fired. `routeNotificationForDatabase()` must return a `MorphMany` relation (the default from `Notifiable` does).
+- **Database channel:** rows are inserted directly, so no `DatabaseNotification` model events (`creating`, `created`, `saving`, `saved`) are fired. `routeNotificationForDatabase()` must return a `MorphMany` relation (the default from `Notifiable` does). The casts and mutators of a custom notification model apply as usual.
 - **Ordering:** queries are processed in primary key order, whatever their `orderBy()`.
 - **Queued notifications:** `via()` is called when the job runs, not when queueing, and several queue settings are not supported, see [Queued notifications](#queued-notifications).
 
@@ -71,7 +71,7 @@ public function handle(BulkNotification $bulkNotification): void
 
 Both methods accept:
 
-- an Eloquent query or relation, read in chunks ordered by primary key (`lazyById()` / `chunkById()`), so the recipients are never all loaded at once. The query's own `orderBy()` is dropped, because chunking by key would skip rows otherwise;
+- an Eloquent query or relation, read in chunks ordered by primary key (`lazyById()` / `chunkById()`), so the recipients are never all loaded at once. The query's own `orderBy()` is dropped, because chunking by key would skip rows otherwise. Its conditions are grouped, so `orWhere()` is safe to use without a closure;
 - or any iterable of notifiables, such as an already filtered collection.
 
 Optional arguments:
@@ -85,17 +85,20 @@ Optional arguments:
 
 If the notification implements `ShouldQueue`, `send()` queues one `Codeama\BulkNotifications\Jobs\SendBulkNotification` job per chunk:
 
-- **Payload:** for a query, only the primary keys are read and queued. Each job loads its chunk again when it runs.
+- **Payload:** for a query, only the primary keys are read and queued. Each job loads its chunk again when it runs, the way Laravel restores queued models: by key, from the models' own database connection and without global scopes. So a query with `withTrashed()` or `withoutGlobalScopes()` still reaches everyone it found. Relations that the query eager loads (`with()`) or that the given models have loaded are loaded again as well, but without the constraints of `with()`.
 - **`via()` timing:** `via()` is called when each chunk job runs, not when the notification is queued, so it sees the notifiables' state at that point.
 - **Queue settings:** like Laravel's queued notifications, the jobs take these settings from the notification:
   - `connection`, `queue`, `delay` and `afterCommit` (or `ShouldQueueAfterCommit`);
-  - `tries`, `timeout`, `maxExceptions`, `failOnTimeout`, `backoff` and `retryUntil`, as properties or methods, or as Laravel's queue attributes (`#[Tries(3)]` etc.) on Laravel versions that have them;
+  - `tries`, `timeout`, `maxExceptions`, `failOnTimeout`, `backoff` and `retryUntil`, as properties, or as Laravel's queue attributes (`#[Tries(3)]` etc.) on Laravel versions that have them. As in Laravel, only `backoff()` and `retryUntil()` can be methods as well;
   - `ShouldBeEncrypted`, and a failed job calls the notification's `failed()` method.
 - **Not supported:**
   - a per-channel `delay` array, `withDelay()`, `viaConnections()` and `viaQueues()`: they are set per notifiable and channel, while one job delivers a whole chunk to all channels;
   - the `middleware()` method and the `$middleware` property;
   - the `#[Connection]`, `#[Queue]` and `#[Delay]` attributes and queue routes (`Queue::route()`), on Laravel versions that have them: use the `connection`, `queue` and `delay` properties instead;
+  - `deleteWhenMissingModels` and `countCrashesAsExceptions`;
   - message groups and deduplicators (`messageGroup`, `withMessageGroups()`, `deduplicationId()`, `withDeduplicators()`) for FIFO queues.
+- **Job name:** the jobs show up as `SendBulkNotification` in Horizon and `failed_jobs`, not under the notification's class name.
+- **Duplicates:** a notifiable that is given twice gets a queued notification once. `sendNow()` delivers it twice, like Laravel.
 - **Notifiables:** they must be Eloquent models, because only their keys are queued. Anything else (e.g. `Notification::route(...)`) throws an `InvalidArgumentException` before any job is queued.
 - **No retries by default:** unless the notification sets `tries`, a job runs once. A retry would deliver the notification again to everyone in the chunk who already got it, so a failed chunk lands in `failed_jobs` and can be retried deliberately. The worker's `--tries` option (or Horizon's `tries`) does not apply to chunk jobs; set `tries` on the notification instead.
 - **Timeout:** unless the notification sets `timeout`, a job may run for 60 seconds, below the default `retry_after` of 90, whatever the worker's `--timeout`. Channels without a bulk implementation, such as mail, still deliver one by one inside the job: 500 emails can take longer than that. Lower the chunk size for such notifications, or raise their `timeout` together with your queue's `retry_after`.

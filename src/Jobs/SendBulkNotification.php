@@ -5,6 +5,7 @@ namespace Codeama\BulkNotifications\Jobs;
 use Codeama\BulkNotifications\BulkNotification;
 use DateTimeInterface;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Database\ModelIdentifier;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Contracts\Queue\ShouldQueueAfterCommit;
@@ -22,8 +23,9 @@ use Throwable;
  *
  * Like Laravel's SendQueuedNotifications, the job takes its settings from the notification: connection, queue,
  * delay (not a per-channel array), afterCommit / ShouldQueueAfterCommit, tries, timeout, maxExceptions,
- * failOnTimeout, backoff, retryUntil and ShouldBeEncrypted, as properties or methods, or as Laravel's queue
- * attributes (#[Tries(3)] etc.) where the Laravel version has them. A failed job calls the notification's failed().
+ * failOnTimeout, backoff, retryUntil and ShouldBeEncrypted, as properties, or as Laravel's queue attributes
+ * (#[Tries(3)] etc.) where the Laravel version has them. Only backoff() and retryUntil() can be methods as well. A failed
+ * job calls the notification's failed().
  */
 class SendBulkNotification implements ShouldQueue
 {
@@ -56,12 +58,16 @@ class SendBulkNotification implements ShouldQueue
      * @param  class-string<Model>  $model
      * @param  array<int, int|string>  $ids
      * @param  array<int, string>|null  $channels
+     * @param  string|null  $modelConnection  The notifiables' database connection ($connection is the queue connection).
+     * @param  list<string>  $relations  The relations to load with the notifiables.
      */
     public function __construct(
         public readonly string $model,
         public readonly array $ids,
         public readonly Notification $notification,
         public readonly ?array $channels = null,
+        public readonly ?string $modelConnection = null,
+        public readonly array $relations = [],
     ) {
         $this->tries = $this->notificationSetting('tries', 'Tries') ?? self::DEFAULT_TRIES;
         $this->timeout = $this->notificationSetting('timeout', 'Timeout') ?? self::DEFAULT_TIMEOUT;
@@ -92,12 +98,20 @@ class SendBulkNotification implements ShouldQueue
     }
 
     /**
+     * Loads the chunk with the code that restores the models of Laravel's own queued notifications: from the connection
+     * they came from (its write connection, as a replica may lag behind) and without global scopes, which were up to the
+     * query that selected the notifiables.
+     *
      * @throws Throwable Whatever a channel throws, so the queue fails or retries the job.
      */
     public function handle(BulkNotification $bulkNotification): void
     {
+        // Laravel 12 does not load the relations of a restored collection, so they are left to loadMissing().
+        $notifiables = $this->restoreCollection(new ModelIdentifier($this->model, $this->ids, [], $this->modelConnection))
+            ->loadMissing($this->relations);
+
         $bulkNotification->sendNow(
-            $this->model::query()->whereKey($this->ids),
+            $notifiables,
             $this->notification,
             $this->channels,
             max(count($this->ids), 1),

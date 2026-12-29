@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- Notification data that cannot be encoded as JSON throws Laravel's `JsonEncodingException`, as with Laravel's database channel, instead of a `JsonException`.
+- The FCM channel throws a `TypeError` for routes that Laravel's `FcmChannel` does not accept either, e.g. a collection of tokens. They were silently ignored.
+
+### Fixed
+
+- Queries with `orWhere()` sent the notification to the same notifiables several times, or endlessly if they filled a chunk, and could miss others. This affected `sendNow()` and queued notifications with more matches than the chunk size.
+- Queued notifications loaded the notifiables from the default database connection, so models of another connection (e.g. `User::on('tenant')`) were not found, or others with the same keys were notified instead. The jobs now use the models' connection, and its write connection like Laravel.
+- Queued notifications silently skipped notifiables that a global scope hides, even if the query included them, e.g. with `withTrashed()` or `withoutGlobalScopes()`.
+- The database channel ignored the casts, mutators and default attributes of a custom notification model. With an `encrypted:array` cast, the data was stored unencrypted. **Rows written by 0.1.0 with such a cast are still unencrypted and cannot be read through the model.**
+- `shouldSend()`, `afterSending()`, `databaseType()`, `initialDatabaseReadAtValue()`, the notifiable's routes and the notification events now run in the notifiable's locale, like in Laravel.
+- `via()` can return a single channel as a string, or `null`, like in Laravel.
+- `sendNow()` failed for queries with joins, because the key column was ambiguous.
+- The jobs of queued notifications load the notifiables' eager loaded relations again, instead of leaving them to one query per notifiable.
+- The FCM channel silently ignored `RegistrationToken` objects.
+- On SQL Server, the database channel exceeded the limit of 2,100 parameters per statement with the default chunk size.
+- The README said that `tries`, `timeout`, `maxExceptions` and `failOnTimeout` can be methods of the notification. As in Laravel, they are only read as properties or attributes.
+
 ## [0.1.0] - 2026-12-22
 
 First release.

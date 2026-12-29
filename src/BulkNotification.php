@@ -26,6 +26,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Str;
 use Illuminate\Support\Testing\Fakes\NotificationFake;
+use Illuminate\Support\Traits\Localizable;
 use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
@@ -38,7 +39,8 @@ use WeakMap;
  * `sendNow()` evaluates `via()` and `shouldSend()` per notifiable like Laravel does, but then hands
  * whole chunks of {@see Recipient}s to a {@see BulkChannel} where one is registered for the channel.
  * As in Laravel, every notifiable gets its own copy of the notification with one id for all its channels.
- * The bulk channels translate every notifiable on their own, in the locale given by {@see Recipient::locale()}.
+ * As there, all of a notifiable's delivery runs in its locale, see {@see Recipient::locale()}: the bulk channels switch to
+ * it for every notifiable on their own, this class does for the events, shouldSend() and afterSending().
  * Channels without a bulk implementation fall back to Laravel's regular per-notifiable delivery.
  *
  * As with Laravel's facade, `sendNow()` always delivers synchronously (the notification's ShouldQueue is
@@ -52,6 +54,8 @@ use WeakMap;
  */
 class BulkNotification
 {
+    use Localizable;
+
     public const int CHUNK_SIZE = 500;
 
     /**
@@ -117,7 +121,7 @@ class BulkNotification
      *
      * Pass an Eloquent query to stream the notifiables from the database in chunks (lazyById),
      * so the full result set never has to be held in memory. The query's own ordering is dropped,
-     * because chunking by id only visits every row when the rows are ordered by id.
+     * see {@see self::chunkable()}.
      *
      * @param  Builder|Relation|iterable  $notifiables  A query for the notifiables, or the notifiables themselves.
      * @param  array<int, string>|null  $channels  Overrides the notification's via() for all notifiables.
@@ -138,7 +142,7 @@ class BulkNotification
 
         /** @var LazyCollection<int, object> $lazy */
         $lazy = $notifiables instanceof Builder || $notifiables instanceof Relation
-            ? (clone $notifiables)->reorder()->lazyById($chunkSize)
+            ? $this->chunkable($notifiables)->lazyById($chunkSize, ...$this->keyColumn($notifiables))
             : LazyCollection::make(function () use ($notifiables): Generator {
                 foreach ($notifiables as $notifiable) {
                     yield $notifiable;
@@ -192,12 +196,12 @@ class BulkNotification
         } catch (Throwable $exception) {
             foreach ($recipients as $recipient) {
                 if (! $this->failureWasReported($recipient->notification)) {
-                    $events->dispatch(new NotificationFailed(
+                    $this->withLocale($recipient->locale(), fn () => $events->dispatch(new NotificationFailed(
                         $recipient->notifiable,
                         $recipient->notification,
                         $channel,
                         ['exception' => $exception],
-                    ));
+                    )));
                 }
             }
 
@@ -209,25 +213,34 @@ class BulkNotification
         foreach ($recipients as $key => $recipient) {
             [$notifiable, $notification, $response] = [$recipient->notifiable, $recipient->notification, $responses[$key] ?? null];
 
-            if (method_exists($notification, 'afterSending')) {
-                $notification->afterSending($notifiable, $channel, $response);
-            }
+            $this->withLocale($recipient->locale(), function () use ($events, $notifiable, $notification, $channel, $response): void {
+                if (method_exists($notification, 'afterSending')) {
+                    $notification->afterSending($notifiable, $channel, $response);
+                }
 
-            $events->dispatch(new NotificationSent($notifiable, $notification, $channel, $response));
+                $events->dispatch(new NotificationSent($notifiable, $notification, $channel, $response));
+            });
         }
     }
 
     /**
      * Laravel's NotificationSender::shouldSendNotification(): the notification's shouldSend(), then the
-     * NotificationSending event, whose listeners can cancel the delivery by returning false.
+     * NotificationSending event, whose listeners can cancel the delivery by returning false. Dispatches
+     * NotificationSkipped (Laravel 13.28+) if one of them does.
      */
-    protected function shouldSend(EventDispatcher $events, object $notifiable, Notification $notification, string $channel): bool
+    protected function shouldSend(EventDispatcher $events, Recipient $recipient, string $channel): bool
     {
-        if (method_exists($notification, 'shouldSend') && $notification->shouldSend($notifiable, $channel) === false) {
-            return false;
+        [$notifiable, $notification] = [$recipient->notifiable, $recipient->notification];
+
+        $shouldSend = (! method_exists($notification, 'shouldSend') || $notification->shouldSend($notifiable, $channel) !== false)
+            && $events->until(new NotificationSending($notifiable, $notification, $channel)) !== false;
+
+        // NotificationSkipped was added in Laravel 13.28; older senders skip without an event.
+        if (! $shouldSend && class_exists(NotificationSkipped::class)) {
+            $events->dispatch(new NotificationSkipped($notifiable, $notification, $channel));
         }
 
-        return $events->until(new NotificationSending($notifiable, $notification, $channel)) !== false;
+        return $shouldSend;
     }
 
     protected function failureWasReported(object $notification): bool
@@ -288,7 +301,14 @@ class BulkNotification
         int $chunkSize = self::CHUNK_SIZE,
     ): void {
         if (! $notifiables instanceof Builder && ! $notifiables instanceof Relation) {
-            $keysByModel = [];
+            /** @var array<string, Model> $models the first model of every group: one class on one connection */
+            $models = [];
+
+            /** @var array<string, list<int|string>> $keys */
+            $keys = [];
+
+            /** @var array<string, array<string, int>> $relations the names of the loaded relations, as keys */
+            $relations = [];
 
             // All keys are collected before the first job is dispatched, so an invalid notifiable queues nothing.
             foreach ($notifiables as $notifiable) {
@@ -299,12 +319,15 @@ class BulkNotification
                     ));
                 }
 
-                $keysByModel[$notifiable::class][] = $notifiable->getKey();
+                $group = $notifiable::class.'|'.$notifiable->getConnectionName();
+                $models[$group] ??= $notifiable;
+                $keys[$group][] = $notifiable->getKey();
+                $relations[$group] = ($relations[$group] ?? []) + array_flip($notifiable->getQueueableRelations());
             }
 
-            foreach ($keysByModel as $model => $keys) {
-                foreach (array_chunk(array_unique($keys), $chunkSize) as $chunk) {
-                    $this->dispatchChunk($model, $chunk, $notification, $channels);
+            foreach ($models as $group => $model) {
+                foreach (array_chunk(array_unique($keys[$group]), $chunkSize) as $chunk) {
+                    $this->dispatchChunk($model, $chunk, array_keys($relations[$group]), $notification, $channels);
                 }
             }
 
@@ -313,13 +336,55 @@ class BulkNotification
 
         $query = $notifiables instanceof Relation ? $notifiables->getQuery() : $notifiables;
         $model = $query->getModel();
+        $relations = array_keys($query->getEagerLoads());
 
-        $query->clone()
-            ->reorder()
+        $this->chunkable($query)
+            ->setEagerLoads([])
             ->select($model->getQualifiedKeyName())
-            ->chunkById($chunkSize, function (EloquentCollection $chunk) use ($model, $notification, $channels): void {
-                $this->dispatchChunk($model::class, $chunk->modelKeys(), $notification, $channels);
-            }, $model->getQualifiedKeyName(), $model->getKeyName());
+            ->chunkById($chunkSize, function (EloquentCollection $chunk) use ($model, $relations, $notification, $channels): void {
+                $this->dispatchChunk($model, $chunk->modelKeys(), $relations, $notification, $channels);
+            }, ...$this->keyColumn($query));
+    }
+
+    /**
+     * The column to chunk a query by and its name in the results. Qualified, as a query with joins can have several
+     * columns of that name.
+     *
+     * @param  Builder<Model>|Relation<Model, Model, mixed>  $query
+     * @return array{string, string}
+     */
+    protected function keyColumn(Builder|Relation $query): array
+    {
+        $model = $query->getModel();
+
+        return [$model->getQualifiedKeyName(), $model->getKeyName()];
+    }
+
+    /**
+     * A copy of the query that can be read in chunks by key and still finds every row of the original once.
+     *
+     * Chunking by key adds an `and id > ?` for every chunk. Without a group around the query's own conditions, it would
+     * only apply to the last one of `a or b`, so rows matching `a` would be found again in every chunk, endlessly if
+     * they fill one. The query's own ordering is dropped, because rows would be skipped unless they are ordered by key.
+     *
+     * @template TQuery of Builder<Model>|Relation<Model, Model, mixed>
+     *
+     * @param  TQuery  $query
+     * @return TQuery
+     */
+    protected function chunkable(Builder|Relation $query): Builder|Relation
+    {
+        $query = clone $query;
+        $query->reorder();
+
+        $base = $query instanceof Relation ? $query->getBaseQuery() : $query->getQuery();
+
+        $conditions = $base->forNestedWhere()->mergeWheres($base->wheres, $base->getRawBindings()['where']);
+
+        $base->wheres = [];
+        $base->setBindings([])->addNestedWhereQuery($conditions);
+
+        return $query;
     }
 
     /**
@@ -343,14 +408,15 @@ class BulkNotification
     }
 
     /**
-     * @param  class-string<Model>  $model
+     * @param  Model  $model  Any model of the chunk's class and connection, the job loads the notifiables like it.
      * @param  array<int, int|string>  $ids
+     * @param  list<string>  $relations  The relations to load with the notifiables.
      * @param  array<int, string>|null  $channels
      */
-    protected function dispatchChunk(string $model, array $ids, Notification $notification, ?array $channels): void
+    protected function dispatchChunk(Model $model, array $ids, array $relations, Notification $notification, ?array $channels): void
     {
         $this->container->make(BusDispatcher::class)->dispatch(
-            new SendBulkNotification($model, $ids, $notification, $channels),
+            new SendBulkNotification($model::class, $ids, $notification, $channels, $model->getConnectionName(), $relations),
         );
     }
 
@@ -358,9 +424,8 @@ class BulkNotification
      * Evaluate via() for every notifiable and give each one its own copy of the notification, like Laravel's
      * NotificationSender: one id per notifiable, shared by all its channels, unless the notification has one already.
      *
-     * shouldSend() and the NotificationSending event are evaluated here for bulk channels only, with
-     * NotificationSkipped (Laravel 13.28+) for the recipients they cancel. For the others Laravel's sender does all of that, so it
-     * still happens once per notifiable and channel.
+     * {@see self::shouldSend()} is evaluated here for bulk channels only. For the others Laravel's sender does all of
+     * that, so it still happens once per notifiable and channel.
      *
      * @param  iterable<object>  $notifiables
      * @param  array<int, string>|null  $channels
@@ -378,7 +443,8 @@ class BulkNotification
 
             $id = (string) Str::uuid();
 
-            foreach ($via as $channel) {
+            // As in Laravel, via() may also return a single channel or null.
+            foreach ((array) $via as $channel) {
                 // Anonymous notifiables have no database to store notifications in, Laravel skips them as well.
                 if ($notifiable instanceof AnonymousNotifiable && $channel === 'database') {
                     continue;
@@ -386,17 +452,12 @@ class BulkNotification
 
                 $copy = clone $notification;
                 $copy->id = $copy->id ?: $id;
+                $recipient = new Recipient($notifiable, $copy);
 
-                if (isset($this->bulkChannels[$channel]) && ! $this->shouldSend($events, $notifiable, $copy, $channel)) {
-                    // NotificationSkipped was added in Laravel 13.28; older senders skip without an event.
-                    if (class_exists(NotificationSkipped::class)) {
-                        $events->dispatch(new NotificationSkipped($notifiable, $copy, $channel));
-                    }
-
-                    continue;
+                if (! isset($this->bulkChannels[$channel])
+                    || $this->withLocale($recipient->locale(), fn (): bool => $this->shouldSend($events, $recipient, $channel))) {
+                    $grouped[$channel][] = $recipient;
                 }
-
-                $grouped[$channel][] = new Recipient($notifiable, $copy);
             }
         }
 

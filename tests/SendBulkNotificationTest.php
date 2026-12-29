@@ -3,8 +3,10 @@
 namespace Codeama\BulkNotifications\Tests;
 
 use ArrayObject;
+use Codeama\BulkNotifications\BulkNotification;
 use Codeama\BulkNotifications\Jobs\SendBulkNotification;
 use Codeama\BulkNotifications\Tests\Fixtures\QueuedGreetingNotification;
+use Codeama\BulkNotifications\Tests\Fixtures\RecordingBulkChannel;
 use Codeama\BulkNotifications\Tests\Fixtures\User;
 use DateTimeInterface;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
@@ -94,6 +96,21 @@ class SendBulkNotificationTest extends TestCase
 
         $this->assertSame(5, $job->tries);
         $this->assertSame(120, $job->timeout);
+    }
+
+    public function test_a_chunk_is_loaded_from_the_write_connection(): void
+    {
+        $received = new ArrayObject;
+        $this->app->instance('received', $received);
+        app(BulkNotification::class)->extend('custom', RecordingBulkChannel::class);
+
+        // The read connection is a database without any tables, like a replica that has not caught up yet.
+        $this->createConnection('replicated', ['read' => ['database' => ':memory:'], 'write' => ['database' => ':memory:']]);
+        $user = User::on('replicated')->create(['name' => 'New user']);
+
+        app(BulkNotification::class)->send([$user], new QueuedGreetingNotification(['custom']));
+
+        $this->assertSame([1], $received->getArrayCopy());
     }
 
     public function test_a_failed_job_calls_the_notifications_failed_method(): void
